@@ -1,0 +1,99 @@
+name: KASKİ başvuru sayfasını izle
+
+on:
+  schedule:
+    - cron: "2-59/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      test_notification:
+        description: "Siteyi kontrol etmeden bir test bildirimi oluştur"
+        type: boolean
+        default: false
+
+permissions:
+  issues: write
+
+concurrency:
+  group: kaski-izle
+  cancel-in-progress: false
+
+jobs:
+  kontrol:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Python hazırla
+        if: inputs.test_notification != true
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Playwright ve Chromium kur
+        if: inputs.test_notification != true
+        run: |
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Başvuru sayfasını kontrol et
+        if: inputs.test_notification != true
+        id: kontrol
+        run: |
+          python - <<'PY'
+          import os
+          from urllib.parse import urlsplit
+
+          from playwright.sync_api import Error, sync_playwright
+
+          url = "https://basvuru.kaski.gov.tr/isbasvuru/"
+          target = urlsplit(url)
+          available = False
+
+          with sync_playwright() as playwright:
+              browser = playwright.chromium.launch()
+              try:
+                  page = browser.new_page()
+                  response = page.goto(
+                      url, wait_until="domcontentloaded", timeout=25_000
+                  )
+                  landed = urlsplit(page.url)
+                  available = (
+                      response is not None
+                      and response.ok
+                      and landed.scheme == target.scheme
+                      and landed.netloc == target.netloc
+                      and landed.path.rstrip("/") == target.path.rstrip("/")
+                  )
+                  status = response.status if response else "yanıt yok"
+                  print(f"HTTP {status}, son adres: {page.url}")
+              except Error as error:
+                  print(str(error).splitlines()[0])
+              finally:
+                  browser.close()
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"available={str(available).lower()}", file=output)
+          PY
+
+      - name: GitHub bildirimi oluştur
+        if: inputs.test_notification == true || steps.kontrol.outputs.available == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEST_NOTIFICATION: ${{ inputs.test_notification }}
+        run: |
+          if [ "$TEST_NOTIFICATION" = "true" ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" \
+              --title "KASKİ test bildirimi" \
+              --body "Bu bir bildirim testidir. Başvuru sayfası kontrol edilmedi."
+            exit 0
+          fi
+
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --limit 100 --json title \
+            --jq 'any(.[]; .title == "KASKİ iş başvuru sayfası açıldı")')
+
+          if [ "$existing" = "false" ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" \
+              --title "KASKİ iş başvuru sayfası açıldı" \
+              --body "Sayfa başarılı HTTP yanıtı verdi: https://basvuru.kaski.gov.tr/isbasvuru/"
+          fi
