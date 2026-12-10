@@ -11,6 +11,7 @@ on:
         default: false
 
 permissions:
+  contents: read
   issues: write
 
 concurrency:
@@ -23,6 +24,10 @@ jobs:
     timeout-minutes: 5
 
     steps:
+      - name: Repo dosyalarını al
+        if: inputs.test_notification != true
+        uses: actions/checkout@v4
+        
       - name: Python hazırla
         if: inputs.test_notification != true
         uses: actions/setup-python@v5
@@ -38,42 +43,7 @@ jobs:
       - name: Başvuru sayfasını kontrol et
         if: inputs.test_notification != true
         id: kontrol
-        run: |
-          python - <<'PY'
-          import os
-          from urllib.parse import urlsplit
-
-          from playwright.sync_api import Error, sync_playwright
-
-          url = "https://basvuru.kaski.gov.tr/isbasvuru/"
-          target = urlsplit(url)
-          available = False
-
-          with sync_playwright() as playwright:
-              browser = playwright.chromium.launch()
-              try:
-                  page = browser.new_page()
-                  response = page.goto(
-                      url, wait_until="domcontentloaded", timeout=25_000
-                  )
-                  landed = urlsplit(page.url)
-                  available = (
-                      response is not None
-                      and response.ok
-                      and landed.scheme == target.scheme
-                      and landed.netloc == target.netloc
-                      and landed.path.rstrip("/") == target.path.rstrip("/")
-                  )
-                  status = response.status if response else "yanıt yok"
-                  print(f"HTTP {status}, son adres: {page.url}")
-              except Error as error:
-                  print(str(error).splitlines()[0])
-              finally:
-                  browser.close()
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              print(f"available={str(available).lower()}", file=output)
-          PY
+        run: python kaski_kontrol.py
 
       - name: GitHub bildirimi oluştur
         if: inputs.test_notification == true || steps.kontrol.outputs.available == 'true'
