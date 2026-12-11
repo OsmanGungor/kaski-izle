@@ -17,7 +17,7 @@ def check_page():
             response = page.goto(
                 URL,
                 wait_until="domcontentloaded",
-                timeout=25_000,
+                timeout=45_000,
             )
             landed = urlsplit(page.url)
             status = response.status if response is not None else "yanıt yok"
