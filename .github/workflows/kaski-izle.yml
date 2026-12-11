@@ -45,7 +45,8 @@ jobs:
         id: kontrol
         run: python kaski_kontrol.py
 
-      - name: Erişim durumunu kaydet ve bildirim gönder
+      - name: Erişim durumunu kaydet ve Issue bildirimi oluştur
+        id: bildirim
         if: inputs.test_notification == true || steps.kontrol.outcome == 'success'
         shell: bash
         env:
@@ -68,6 +69,7 @@ jobs:
           title="KASKİ iş başvuru sayfası açıldı"
           body="Sayfa başarılı HTTP yanıtı verdi: https://basvuru.kaski.gov.tr/isbasvuru/"
           marker="<!-- kaski-erisim-kesildi -->"
+          pending="<!-- kaski-eposta-bekliyor -->"
           issues="repos/$GITHUB_REPOSITORY/issues"
 
           # En son gerçek bildirimi, açık veya kapalı olmasına bakmadan bul.
@@ -75,22 +77,77 @@ jobs:
             jq -cs --arg title "$title" \
               '[.[][] | select(.pull_request == null and .title == $title and .user.login == "github-actions[bot]")] | first // empty')
 
-          if [ -z "$latest" ]; then
-            if [ "$AVAILABLE" = "true" ]; then
-              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          issue_number=$(jq -r '.number' <<< "$latest")
+          issue_body=$(jq -r '.body // ""' <<< "$latest")
+
+          if [ "$AVAILABLE" = "false" ]; then
+            if [[ -n "$issue_number" && "$issue_body" != *"$marker"* ]]; then
+              gh api --method PATCH "$issues/$issue_number" \
+                -f body="$(printf '%s\n\n%s' "$issue_body" "$marker")" >/dev/null
             fi
             exit 0
           fi
 
-          issue_number=$(jq -r '.number' <<< "$latest")
-          issue_body=$(jq -r '.body // ""' <<< "$latest")
-
-          if [[ "$issue_body" == *"$marker"* ]]; then
-            if [ "$AVAILABLE" = "true" ]; then
-              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
-            fi
-          elif [ "$AVAILABLE" = "false" ]; then
-            # Kesintiyi kaydet. Bir sonraki başarılı kontrol yeni bir Issue oluşturur.
-            gh api --method PATCH "$issues/$issue_number" \
-              -f body="$(printf '%s\n\n%s' "$issue_body" "$marker")" >/dev/null
+          if [[ -z "$issue_number" || "$issue_body" == *"$marker"* ]]; then
+            issue_number=$(gh api --method POST "$issues" -f title="$title" \
+              -f body="$(printf '%s\n\n%s' "$body" "$pending")" --jq .number)
+          elif [[ "$issue_body" != *"$pending"* ]]; then
+            exit 0
           fi
+
+          printf 'email_issue_number=%s\n' "$issue_number" >> "$GITHUB_OUTPUT"
+
+      - name: E-posta bildirimi gönder
+        if: steps.bildirim.outputs.email_issue_number != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ steps.bildirim.outputs.email_issue_number }}
+          SMTP_HOST: ${{ vars.KASKI_SMTP_HOST || 'smtp.gmail.com' }}
+          SMTP_PORT: ${{ vars.KASKI_SMTP_PORT || '465' }}
+          SMTP_USERNAME: ${{ secrets.KASKI_SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.KASKI_SMTP_PASSWORD }}
+          MAIL_RECIPIENT: ${{ secrets.KASKI_MAIL_TO }}
+        run: |
+          if [[ -z "$SMTP_USERNAME" || -z "$SMTP_PASSWORD" || -z "$MAIL_RECIPIENT" ]]; then
+            echo "::warning::KASKI_SMTP_USERNAME, KASKI_SMTP_PASSWORD ve KASKI_MAIL_TO secret değerlerini ekleyin."
+            exit 0
+          fi
+
+          python - <<'PY'
+          import os
+          import smtplib
+          import ssl
+          from email.message import EmailMessage
+
+          from kaski_kontrol import URL
+
+          host = os.environ["SMTP_HOST"]
+          port = int(os.environ["SMTP_PORT"])
+          username = os.environ["SMTP_USERNAME"]
+          recipient = os.environ["MAIL_RECIPIENT"]
+          tls = ssl.create_default_context()
+
+          message = EmailMessage()
+          message["From"] = username
+          message["To"] = recipient
+          message["Subject"] = "KASKI ISBASVURU SAYFASI ACILDI"
+          message.set_content(URL)
+
+          if port == 465:
+              smtp = smtplib.SMTP_SSL(host, port, timeout=20, context=tls)
+          else:
+              smtp = smtplib.SMTP(host, port, timeout=20)
+          try:
+              if port != 465:
+                  smtp.starttls(context=tls)
+              smtp.login(username, os.environ["SMTP_PASSWORD"])
+              smtp.send_message(message)
+          finally:
+              smtp.close()
+          PY
+
+          issue="repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER"
+          issue_body=$(gh api "$issue" --jq '.body // ""')
+          sent_body=${issue_body/'<!-- kaski-eposta-bekliyor -->'/'<!-- kaski-eposta-gonderildi -->'}
+          gh api --method PATCH "$issue" -f body="$sent_body" >/dev/null
