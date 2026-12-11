@@ -27,7 +27,7 @@ jobs:
       - name: Repo dosyalarını al
         if: inputs.test_notification != true
         uses: actions/checkout@v4
-        
+
       - name: Python hazırla
         if: inputs.test_notification != true
         uses: actions/setup-python@v5
@@ -45,11 +45,13 @@ jobs:
         id: kontrol
         run: python kaski_kontrol.py
 
-      - name: GitHub bildirimi oluştur
-        if: inputs.test_notification == true || steps.kontrol.outputs.available == 'true'
+      - name: Erişim durumunu kaydet ve bildirim gönder
+        if: inputs.test_notification == true || steps.kontrol.outcome == 'success'
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TEST_NOTIFICATION: ${{ inputs.test_notification }}
+          AVAILABLE: ${{ steps.kontrol.outputs.available }}
         run: |
           if [ "$TEST_NOTIFICATION" = "true" ]; then
             gh issue create --repo "$GITHUB_REPOSITORY" \
@@ -58,12 +60,37 @@ jobs:
             exit 0
           fi
 
-          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
-            --limit 100 --json title \
-            --jq 'any(.[]; .title == "KASKİ iş başvuru sayfası açıldı")')
+          case "$AVAILABLE" in
+            true|false) ;;
+            *) echo "Site kontrolü geçerli bir sonuç üretmedi." >&2; exit 1 ;;
+          esac
 
-          if [ "$existing" = "false" ]; then
-            gh issue create --repo "$GITHUB_REPOSITORY" \
-              --title "KASKİ iş başvuru sayfası açıldı" \
-              --body "Sayfa başarılı HTTP yanıtı verdi: https://basvuru.kaski.gov.tr/isbasvuru/"
+          title="KASKİ iş başvuru sayfası açıldı"
+          body="Sayfa başarılı HTTP yanıtı verdi: https://basvuru.kaski.gov.tr/isbasvuru/"
+          marker="<!-- kaski-erisim-kesildi -->"
+          issues="repos/$GITHUB_REPOSITORY/issues"
+
+          # En son gerçek bildirimi, açık veya kapalı olmasına bakmadan bul.
+          latest=$(gh api --paginate "$issues?state=all&creator=github-actions%5Bbot%5D&sort=created&direction=desc&per_page=100" |
+            jq -cs --arg title "$title" \
+              '[.[][] | select(.pull_request == null and .title == $title and .user.login == "github-actions[bot]")] | first // empty')
+
+          if [ -z "$latest" ]; then
+            if [ "$AVAILABLE" = "true" ]; then
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+            fi
+            exit 0
+          fi
+
+          issue_number=$(jq -r '.number' <<< "$latest")
+          issue_body=$(jq -r '.body // ""' <<< "$latest")
+
+          if [[ "$issue_body" == *"$marker"* ]]; then
+            if [ "$AVAILABLE" = "true" ]; then
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+            fi
+          elif [ "$AVAILABLE" = "false" ]; then
+            # Kesintiyi kaydet. Bir sonraki başarılı kontrol yeni bir Issue oluşturur.
+            gh api --method PATCH "$issues/$issue_number" \
+              -f body="$(printf '%s\n\n%s' "$issue_body" "$marker")" >/dev/null
           fi
